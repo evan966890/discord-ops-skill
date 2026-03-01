@@ -323,6 +323,37 @@ SOUL.md 侧：chief-director 每次回复只能是工具调用 + NO_REPLY，不�
 
 **修复**: 把所有非总监 agent 的直接回复从 `好的` 改为 `已完成，详见频道。`。绝对不能改为 `NO_REPLY`（会触发 `isSilentReplyText()` 导致 announce 被静默跳过）。
 
+### 陷阱 14: Opus 模型工具调用之间的"旁白"文字泄露
+
+**症状**: Discord 频道出现 "I need to first search memory for any prior context, then kick off the meeting process." 等英文旁白，或 "Now spawning the first round of discussion with 6 agents:" 等内部计划
+
+**原因**: Claude Opus 4.6 有强烈的 "narrate actions" 倾向——在连续多个工具调用之间输出描述自己正在做什么的文字。Gateway 把工具调用之间的每段文字都作为独立的直接回复发到 Discord。Sonnet 4.6 较少出现此问题。
+
+**关键区分**: SOUL.md 中写"回复只写 NO_REPLY"对 Opus 不够——Opus 把 NO_REPLY 理解为"最终回复"，但中间步骤的旁白文字照输不误。
+
+**修复（SOUL.md 层面）**:
+1. 在 SOUL.md 第 3 行（文档开头）放加粗的零文字输出规则，明确列出"工具调用之前的文字"、"工具调用之间的文字"、"工具调用之后的文字"都会泄露
+2. 列出真实泄露文字作为错误示范（如 "I need to first search memory..."）
+3. 给出正确/错误对比：`text + tool + text + tool`（错误）vs `tool + tool + NO_REPLY`（正确）
+4. 在文档最后再放一个提醒段落（LLM 对长文档的注意力是 U 型，开头和结尾最强）
+
+**注意**: 这是模型层面的行为差异，不是 OpenClaw bug。不同模型需要不同强度的约束措辞。
+
+### 陷阱 15: 清 session 只清了 agents/main/ 导致旧上下文残留
+
+**症状**: 总监说"这篇文章已经写好了，就是上面那份"，但你明明刚清了 session 重启了 gateway
+
+**原因**: 每个 agent 有独立的 sessions 目录 `~/.openclaw/agents/{agent-id}/sessions/`。如果只清 `agents/main/sessions/`，其他 10 个 agent 的旧会话（.jsonl 历史 + sessions.json 索引）完全不受影响。总监的旧 session 还记得上一篇稿子。
+
+**修复**: 清 session 必须用通配符覆盖所有 agent：
+```bash
+for agent_dir in ~/.openclaw/agents/*/sessions; do
+  echo '{}' > "$agent_dir/sessions.json"
+  find "$agent_dir" -maxdepth 1 -name "*.jsonl" -delete
+done
+```
+同时删除 workspace 中的残留文件（如 `workspace-chief-director/drafts/*.md`）。
+
 ---
 
 ## 重启操作
