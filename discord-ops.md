@@ -27,7 +27,9 @@ Agent Session (LLM)
 | `~/Library/LaunchAgents/ai.openclaw.gateway.plist` | Gateway launchd 服务 |
 | `~/Library/LaunchAgents/ai.openclaw.discord-watchdog.plist` | WebSocket 看门狗（每10分钟） |
 | `~/.openclaw/discord-watchdog.sh` | 看门狗脚本（检测 WS 断连+自动重启） |
-| `~/.openclaw/proxy-preload.cjs` | 全局 fetch 代理（备用方案） |
+| `~/.openclaw/proxy-preload.cjs` | 全局 fetch 代理（已加载，解决 REST/embedding/CDN 代理） |
+| `~/.openclaw/agents/main/agent/auth-profiles.json` | OAuth token 存储（openai-codex 等） |
+| `~/.codex/auth.json` | Codex CLI OAuth token（需手动同步到 auth-profiles.json） |
 | `/tmp/openclaw/openclaw-YYYY-MM-DD.log` | 结构化日志（JSONL） |
 | `~/.openclaw/logs/gateway.log` | Gateway stdout |
 | `~/.openclaw/logs/gateway.err.log` | Gateway stderr |
@@ -136,13 +138,25 @@ curl -s "https://discord.com/api/v10/users/@me/guilds" \
 
 **症状**: Discord WebSocket 反复断连（code 1005/1006），gateway.log 显示 `WebSocket connection closed`，消息收不到
 
-**原因**: Node 22 的 `--use-env-proxy` 是实验性功能（`EnvHttpProxyAgent`），会干扰 WebSocket 长连接。Discord 的 `ws` 库不兼容这个全局代理拦截
+**原因**: Node 22 的 `--use-env-proxy` 是实验性功能，全局拦截所有连接（包括 `http.request()`/`https.request()`/WebSocket upgrade），`ws` 库的 TCP 长连接被 `EnvHttpProxyAgent` 干扰
 
-**修复**: 从 plist 移除 `NODE_OPTIONS=--use-env-proxy`。Discord 用自己的 proxy 配置（`channels.discord.proxy` in openclaw.json）
+**修复**: 用 `--require=proxy-preload.cjs` 替代 `--use-env-proxy`：
+```
+NODE_OPTIONS=--require=$HOME/.openclaw/proxy-preload.cjs
+```
+
+**两者区别**:
+| 方案 | 影响范围 | WebSocket | fetch 代理 |
+|------|---------|-----------|-----------|
+| `--use-env-proxy` | 全局（http/https/undici/ws） | 破坏 | 生效 |
+| `--require=proxy-preload.cjs` | 仅 undici fetch dispatcher | 不影响 | 生效 |
+
+proxy-preload.cjs 只调用 `setGlobalDispatcher(new EnvHttpProxyAgent())`，仅影响 undici 的 fetch，不碰 `ws` 库用的原生 TCP/TLS 连接。
 
 **绝对不要做**:
 - 不要在 gateway plist 中设置 `NODE_OPTIONS=--use-env-proxy`
 - 不要设置 `all_proxy=socks5://...`（Python httpx 和 Node undici 都不兼容 SOCKS5 直连）
+- 不要同时用 `--use-env-proxy` 和 `--require=proxy-preload.cjs`
 
 ### 陷阱 2: openclaw gateway install 覆盖 plist
 
@@ -181,27 +195,40 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.gateway.plis
 
 **症状**: `DiscordMessageListener timed out after 30000ms`，`memory sync failed: TypeError: fetch failed`
 
-**原因**: memorySearch 用 OpenAI API 做 embedding，通过 Node native fetch 走代理失败。fetch 失败导致 10-15 秒超时，级联导致 30 秒消息监听器超时
+**原因**: memorySearch 用 OpenAI API 做 embedding，如果 Node native fetch 无法走代理，API 调用超时 10-15 秒，级联导致 30 秒消息监听器超时
 
-**修复**: 禁用 memorySearch：
+**修复（已实施）**: 使用 `proxy-preload.cjs` 让 fetch 走代理（陷阱 1 的方案），memorySearch 保持启用：
 ```json
 "memorySearch": {
-  "enabled": false,
+  "enabled": true,
   "provider": "openai",
   "fallback": "none"
 }
 ```
+
+**紧急回退**: 如果 proxy-preload 出问题，可临时禁用 memorySearch：
+```json
+"memorySearch": { "enabled": false, "provider": "openai", "fallback": "none" }
+```
 注意 `provider: "none"` 不是合法值（会导致配置校验失败），必须用 `enabled: false`
 
-### 陷阱 6: OAuth token 过期（如 openai-codex）
+### 陷阱 6: openai-codex OAuth token 过期
 
 **症状**: `[openai-codex] Token refresh failed: 401`，`refresh_token_reused`
 
-**原因**: OAuth refresh token 已被使用过，需要重新认证
+**原因**: Codex CLI 和 OpenClaw 各自刷新 refresh token，一方用过后另一方的就失效。两边没有自动同步机制
 
-**影响**: 使用 OAuth 认证模型的 agent 第一次调用失败，然后回退到 fallback 模型。回退多花 ~1 秒
+**影响**: 使用 openai-codex 作为主模型的 agent 会第一次调用失败，然后回退到 fallback 模型。回退会多花 ~1 秒
 
-**修复**: 重新运行 `openclaw auth <provider>` 或将 agent 主模型改为非 OAuth 模型
+**修复**: 从 Codex CLI 同步新 token 到 OpenClaw：
+1. 终端运行 `codex` 触发 OAuth 重新登录（如果 codex 的 token 也过期）
+2. 从 `~/.codex/auth.json` 复制 token 到 `~/.openclaw/agents/main/agent/auth-profiles.json`：
+   - `tokens.access_token` -> `profiles["openai-codex:default"].access`
+   - `tokens.refresh_token` -> `profiles["openai-codex:default"].refresh`
+   - token JWT 的 `exp` claim（秒）x 1000 -> `profiles["openai-codex:default"].expires`（毫秒）
+3. 重启 gateway
+
+**检查过期时间**: `openclaw models status 2>&1 | grep "openai-codex"`，看 `expires in` 字段
 
 ### 陷阱 7: Agent 回复 NO_REPLY
 
@@ -221,19 +248,48 @@ tail -5 SESSION_FILE | python3 -c "import sys,json; [print(json.loads(l).get('me
 
 **症状**: Agent 看不到用户发送的图片/文件附件
 
-**原因**: Discord CDN (cdn.discordapp.com) 通过 VPN/代理解析到私有 IP 段，被 SSRF guard 拦截。附件元数据被静默丢弃
+**原因**: Discord CDN (cdn.discordapp.com) 通过代理解析到私有 IP 段，被 SSRF guard 拦截。`appendResolvedMediaFromAttachments()` 不传 `fetchImpl` 参数，错误通过 `logVerbose()` 静默记录
 
-**临时方案**: 无完美解决方案。`proxy-preload.cjs` 可以部分修复但会引入 WebSocket 问题。等待 OpenClaw 上游修复 (#28816)
+**修复（已实施）**: `proxy-preload.cjs` 对 Discord 域名移除 SSRF guard 的 pinned dispatcher，让全局代理接管
+- 上游 bug: openclaw/openclaw#25232
 
 ### 陷阱 9: Discord REST API 不走 proxy
 
 **症状**: REST API 调用超时或 `fetch failed`，但 WebSocket 正常
 
-**原因**: OpenClaw 底层用 @buape/carbon 库发送 REST API 请求，carbon 的 RequestClient 使用 globalThis.fetch 但不传递 proxy 配置。只有 WebSocket gateway 连接用了 `channels.discord.proxy`
+**原因**: OpenClaw 底层用 @buape/carbon 库发送 REST API 请求，carbon 的 RequestClient 使用 globalThis.fetch 但不传递 `channels.discord.proxy` 配置。只有 WebSocket gateway 连接用了代理
 
-**现状**: plist 设置了 HTTP_PROXY/HTTPS_PROXY 环境变量（大小写都有），但未设 `--use-env-proxy`，所以 Node native fetch 不读代理。REST API 能工作可能依赖透明代理或 DNS 层面解析
+**修复（已实施）**: `proxy-preload.cjs` 通过 `setGlobalDispatcher(new EnvHttpProxyAgent())` 让所有 fetch 走代理
+- 上游 bug: 已提交 issue（@buape/carbon REST 应使用 discord.proxy 配置）
 
-**如果 REST 失败**: 考虑用 `proxy-preload.cjs`（`NODE_OPTIONS=--require=$HOME/.openclaw/proxy-preload.cjs`），但注意这会影响 WebSocket 稳定性。需要权衡
+### 陷阱 10: subagents.allowAgents 未配置导致 Agent 无法派遣任务
+
+**症状**: chief-director 调用 `sessions_spawn` 报错 `agentId is not allowed for sessions_spawn (allowed: none)`，`agents_list` 只返回自己
+
+**原因**: `tools.agentToAgent` 和 `subagents.allowAgents` 是两个独立权限：
+| 配置 | 工具 | 用途 |
+|------|------|------|
+| `tools.agentToAgent.allow` | `sessions_send` | 向已有 session 发消息 |
+| `agents.list[].subagents.allowAgents` | `sessions_spawn` | 创建新的子 agent session |
+
+**修复**: 在需要派遣任务的 agent 配置中添加：
+```json
+{
+  "id": "<AGENT_ID>",
+  "subagents": {
+    "allowAgents": ["*"]
+  }
+}
+```
+注意：`allowAgents` 只能放在 `agents.list[]` 的个体配置中，不能放在 `agents.defaults.subagents`（会报 unknown config key）
+
+### 陷阱 11: Codex CLI 和 OpenClaw OAuth token 不同步
+
+**症状**: `[openai-codex] Token refresh failed: 401`，`refresh_token_reused`
+
+**原因**: Codex CLI (`~/.codex/auth.json`) 和 OpenClaw (`~/.openclaw/agents/main/agent/auth-profiles.json`) 各自维护 OAuth token，一方刷新 refresh token 后另一方的就作废
+
+**修复**: 见陷阱 6 的详细同步步骤
 
 ---
 
@@ -297,7 +353,7 @@ openclaw status --deep 2>&1 | grep -E "Discord|Gateway|Health"
 
 ## Gateway plist 环境变量规范
 
-plist 中应有的环境变量（不要多也不要少）：
+当前 plist 中应有的环境变量（不要多也不要少）：
 
 ```
 # 代理（给 Node.js 库读取，如 axios、got、https-proxy-agent）
@@ -308,23 +364,26 @@ https_proxy=http://127.0.0.1:10808
 NO_PROXY=localhost,127.0.0.1,::1,0.0.0.0
 no_proxy=localhost,127.0.0.1,::1,0.0.0.0
 
+# fetch 代理预加载（解决 REST API + memorySearch + CDN 代理问题）
+NODE_OPTIONS=--require=$HOME/.openclaw/proxy-preload.cjs
+
 # 不要设置的：
-# NODE_OPTIONS=--use-env-proxy  ← 破坏 WebSocket
-# all_proxy=socks5://...        ← 破坏 httpx 和 undici
-# OPENCLAW_LOG_VERBOSE=1        ← 仅调试时临时添加
+# NODE_OPTIONS=--use-env-proxy  <- 破坏 WebSocket（拦截所有连接包括 ws 库）
+# all_proxy=socks5://...        <- 破坏 httpx 和 undici
+# OPENCLAW_LOG_VERBOSE=1        <- 仅调试时临时添加
 
 # API Keys（按需，替换为实际值）
-OPENAI_API_KEY=sk-proj-...
-BOCHA_API_KEY=...
-BRAVE_API_KEY=...
-FIRECRAWL_API_KEY=...
-GOOGLE_API_KEY=...
-TAVILY_API_KEY=...
+OPENAI_API_KEY=<YOUR_OPENAI_API_KEY>
+BOCHA_API_KEY=<YOUR_BOCHA_API_KEY>
+BRAVE_API_KEY=<YOUR_BRAVE_API_KEY>
+FIRECRAWL_API_KEY=<YOUR_FIRECRAWL_API_KEY>
+GOOGLE_API_KEY=<YOUR_GOOGLE_API_KEY>
+TAVILY_API_KEY=<YOUR_TAVILY_API_KEY>
 
 # OpenClaw 服务
 HOME=/Users/<username>
 OPENCLAW_GATEWAY_PORT=18789
-OPENCLAW_GATEWAY_TOKEN=<your-token>
+OPENCLAW_GATEWAY_TOKEN=<YOUR_GATEWAY_TOKEN>
 ```
 
 ---
@@ -336,7 +395,7 @@ OPENCLAW_GATEWAY_TOKEN=<your-token>
 `ai.openclaw.discord-watchdog` 每 10 分钟运行一次：
 - 检查 gateway 是否在运行
 - 读取日志判断 WebSocket 是否在 login 后断连
-- 如果 login 超过 1 小时且有后续断连 → 自动重启
+- 如果 login 超过 1 小时且有后续断连 -> 自动重启
 
 日志：`~/.openclaw/logs/discord-watchdog.log`
 
@@ -355,8 +414,10 @@ cat ~/.openclaw/logs/discord-watchdog.log | tail -5
 |------|---------|---------|
 | 消息完全收不到 | `grep "logged in" gateway.log \| tail -1` | WebSocket 未连接或已断连 |
 | 消息收到但不回复 | 查 session JSONL 最后回复 | NO_REPLY / 模型调用失败 |
-| 回复延迟很久 | `grep "memory sync failed" err.log` | memorySearch 阻塞 |
-| 间歇性断连 | `grep "WebSocket.*closed" gateway.log` | 代理不稳/NODE_OPTIONS 问题 |
+| 回复延迟很久 | `grep "memory sync failed" err.log` | memorySearch 阻塞（检查 proxy-preload） |
+| 间歇性断连 | `grep "WebSocket.*closed" gateway.log` | 检查是否误用 `--use-env-proxy` |
 | 配置改了不生效 | `openclaw doctor 2>&1 \| head -5` | 配置语法错误 / 需要重启 |
-| 附件看不到 | 检查 SSRF guard 日志 | CDN 域名被 SSRF 拦截 |
+| 附件看不到 | 检查 SSRF guard 日志 | CDN 域名被 SSRF 拦截（proxy-preload 应已修复） |
 | cron 任务不发消息 | `grep "guildId required" log` | delivery 配置缺少 channel |
+| Agent 无法派遣任务 | `agents_list` 返回空/只有自己 | 缺 `subagents.allowAgents` 配置 |
+| 模型首次调用失败 | `grep "Token refresh failed" err.log` | openai-codex OAuth 过期，同步 codex token |

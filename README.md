@@ -6,8 +6,8 @@ Claude Code skill for maintaining and troubleshooting OpenClaw Discord integrati
 
 When you encounter Discord connectivity issues with OpenClaw agents, invoke `/discord-ops` in Claude Code. The skill provides:
 
-- **5-step diagnostic flow**: Gateway status → error logs → WebSocket connection → message reception → REST API test
-- **9 documented pitfalls** from real-world production incidents (proxy, WebSocket, config traps)
+- **5-step diagnostic flow**: Gateway status -> error logs -> WebSocket connection -> message reception -> REST API test
+- **11 documented pitfalls** from real-world production incidents (proxy, WebSocket, config traps)
 - **Ready-to-run commands** for testing Discord REST API, checking bot guild membership, inspecting agent session logs
 - **Restart procedures** (standard & emergency) with verification steps
 - **Configuration reference** for plist environment variables, `openclaw.json` Discord section, agent-channel bindings
@@ -21,10 +21,12 @@ When you encounter Discord connectivity issues with OpenClaw agents, invoke `/di
 | 3 | `requireMention: true` silently drops messages | Bot ignores all messages without @mention |
 | 4 | Wildcard `"*"` in guilds config | Message routing anomalies with allowlist policy |
 | 5 | memorySearch (OpenAI embeddings) blocks listeners | 30s timeout on message processing |
-| 6 | openai-codex OAuth token expiry | First model call fails, falls back to GLM-5 |
+| 6 | openai-codex OAuth token expiry | First model call fails, falls back to secondary model |
 | 7 | Agent responds with NO_REPLY | Looks like no response but is intentional behavior |
 | 8 | SSRF guard blocks Discord CDN | File/image attachments silently dropped |
 | 9 | Discord REST API bypasses proxy config | REST calls fail while WebSocket works fine |
+| 10 | `subagents.allowAgents` not configured | Agent dispatch blocked, `sessions_spawn` denied |
+| 11 | Codex CLI and OpenClaw OAuth token desync | Model fallback on first call due to refresh token conflict |
 
 ## Install
 
