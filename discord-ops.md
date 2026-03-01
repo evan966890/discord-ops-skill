@@ -11,10 +11,10 @@ description: OpenClaw Discord maintenance and troubleshooting. Use when diagnosi
 用户 Discord 消息
   ↓
 Discord WebSocket (wss://gateway.discord.gg)
-  ↓ (通过 HTTP 代理)
-OpenClaw Gateway (Node 22, port 18789)
+  ↓ (通过 xray HTTP 代理 127.0.0.1:10808)
+OpenClaw Gateway (Node 22, PID on port 18789)
   ↓ (路由到 agent channel binding)
-Agent Session (LLM)
+Agent Session (GLM-5 / deepseek-chat)
   ↓ (回复通过 Discord REST API)
 用户看到回复
 ```
@@ -37,28 +37,29 @@ Agent Session (LLM)
 
 ### Discord 配置速查
 
-检查 `~/.openclaw/openclaw.json` 中的以下字段：
+- **Bot ID**: `1471679440260956160` (@macstudio)
+- **Owner User ID**: `1214997722311036978`
+- **Guild 1**: `1475813925038588018` (公众号运营中心)
+- **Guild 2**: `1470051171111538841` (Evan的龙虾服务器)
+- **Proxy**: `http://127.0.0.1:10808` (xray)
+- **groupPolicy**: `allowlist`（guild 必须显式列出）
+- **requireMention**: `false`（不需要 @bot）
 
-```json
-{
-  "channels": {
-    "discord": {
-      "enabled": true,
-      "token": "<YOUR_BOT_TOKEN>",
-      "proxy": "http://127.0.0.1:10808",
-      "groupPolicy": "allowlist",
-      "guilds": {
-        "<GUILD_ID>": { "requireMention": false }
-      }
-    }
-  }
-}
-```
+### Agent Channel 绑定
 
-Agent channel 绑定位于 `agents.bindings[]`，格式：
-```json
-{ "agentId": "<agent-id>", "match": { "channel": "discord", "peer": { "kind": "channel", "id": "<CHANNEL_ID>" } } }
-```
+| Agent | Channel ID |
+|-------|-----------|
+| chief-director | 1475817067671453836 |
+| content-editor | 1475817209996644453 |
+| copywriter | 1475817263604170833 |
+| visual-designer | 1475817323544711289 |
+| wechat-ops | 1475817380587245618 |
+| community-ops | 1475817524565377037 |
+| data-analyst | 1475817567313723534 |
+| business-dev | 1475817601576997009 |
+| video-director | 1475817645554274338 |
+| video-editor | 1475817692022833152 |
+| short-video-ops | 1475817741066702888 |
 
 ---
 
@@ -96,7 +97,7 @@ grep "logged in to discord" ~/.openclaw/logs/gateway.log | tail -3
 # 检查 WebSocket 断连
 grep "WebSocket connection closed" ~/.openclaw/logs/gateway.log | tail -5
 
-# 检查网络连接（假设代理端口为 10808）
+# 检查网络连接
 lsof -p $(pgrep -f "openclaw.*gateway") -i TCP 2>/dev/null | grep -E "ESTABLISHED.*10808"
 ```
 
@@ -113,21 +114,17 @@ grep "lane enqueue\|lane dequeue\|embedded run" /tmp/openclaw/openclaw-$(date -u
 ### Step 5: 测试 Discord API
 
 ```bash
-# REST API 连通性测试（替换 TOKEN 和 CHANNEL_ID）
-BOT_TOKEN="<YOUR_BOT_TOKEN>"
-CHANNEL_ID="<TEST_CHANNEL_ID>"
-PROXY="http://127.0.0.1:10808"
-
-curl -s -X POST "https://discord.com/api/v10/channels/$CHANNEL_ID/messages" \
-  -H "Authorization: Bot $BOT_TOKEN" \
+# REST API 连通性（通过代理发消息）
+curl -s -X POST "https://discord.com/api/v10/channels/1475817067671453836/messages" \
+  -H "Authorization: Bot YOUR_BOT_TOKEN_HERE" \
   -H "Content-Type: application/json" \
   -d '{"content":"[诊断] Discord REST API 连通性测试"}' \
-  --proxy "$PROXY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(f'OK: id={d.get(\"id\")}')"
+  --proxy http://127.0.0.1:10808 | python3 -c "import sys,json; d=json.load(sys.stdin); print(f'OK: id={d.get(\"id\")}')"
 
 # Bot guild 检查
 curl -s "https://discord.com/api/v10/users/@me/guilds" \
-  -H "Authorization: Bot $BOT_TOKEN" \
-  --proxy "$PROXY" | python3 -c "import sys,json; [print(f'{g[\"name\"]} ({g[\"id\"]})') for g in json.loads(sys.stdin.read())]"
+  -H "Authorization: Bot YOUR_BOT_TOKEN_HERE" \
+  --proxy http://127.0.0.1:10808 | python3 -c "import sys,json; [print(f'{g[\"name\"]} ({g[\"id\"]})') for g in json.loads(sys.stdin.read())]"
 ```
 
 ---
@@ -142,7 +139,7 @@ curl -s "https://discord.com/api/v10/users/@me/guilds" \
 
 **修复**: 用 `--require=proxy-preload.cjs` 替代 `--use-env-proxy`：
 ```
-NODE_OPTIONS=--require=$HOME/.openclaw/proxy-preload.cjs
+NODE_OPTIONS=--require=/Users/evanstudio/.openclaw/proxy-preload.cjs
 ```
 
 **两者区别**:
@@ -218,14 +215,14 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.gateway.plis
 
 **原因**: Codex CLI 和 OpenClaw 各自刷新 refresh token，一方用过后另一方的就失效。两边没有自动同步机制
 
-**影响**: 使用 openai-codex 作为主模型的 agent 会第一次调用失败，然后回退到 fallback 模型。回退会多花 ~1 秒
+**影响**: 使用 openai-codex 作为主模型的 agent（如 chief-director）会第一次调用失败，然后回退到 fallback 模型（GLM-5）。回退会多花 ~1 秒
 
 **修复**: 从 Codex CLI 同步新 token 到 OpenClaw：
 1. 终端运行 `codex` 触发 OAuth 重新登录（如果 codex 的 token 也过期）
 2. 从 `~/.codex/auth.json` 复制 token 到 `~/.openclaw/agents/main/agent/auth-profiles.json`：
-   - `tokens.access_token` -> `profiles["openai-codex:default"].access`
-   - `tokens.refresh_token` -> `profiles["openai-codex:default"].refresh`
-   - token JWT 的 `exp` claim（秒）x 1000 -> `profiles["openai-codex:default"].expires`（毫秒）
+   - `tokens.access_token` → `profiles["openai-codex:default"].access`
+   - `tokens.refresh_token` → `profiles["openai-codex:default"].refresh`
+   - token JWT 的 `exp` claim（秒）× 1000 → `profiles["openai-codex:default"].expires`（毫秒）
 3. 重启 gateway
 
 **检查过期时间**: `openclaw models status 2>&1 | grep "openai-codex"`，看 `expires in` 字段
@@ -275,7 +272,7 @@ tail -5 SESSION_FILE | python3 -c "import sys,json; [print(json.loads(l).get('me
 **修复**: 在需要派遣任务的 agent 配置中添加：
 ```json
 {
-  "id": "<AGENT_ID>",
+  "id": "chief-director",
   "subagents": {
     "allowAgents": ["*"]
   }
@@ -290,6 +287,41 @@ tail -5 SESSION_FILE | python3 -c "import sys,json; [print(json.loads(l).get('me
 **原因**: Codex CLI (`~/.codex/auth.json`) 和 OpenClaw (`~/.openclaw/agents/main/agent/auth-profiles.json`) 各自维护 OAuth token，一方刷新 refresh token 后另一方的就作废
 
 **修复**: 见陷阱 6 的详细同步步骤
+
+### 陷阱 12: Subagent announce 消息泄露到 Discord
+
+**症状**: Discord 频道出现 "✅ Subagent content-editor finished" 系统消息，或总监的内部处理文字（如 "收到洞见、灵犀四人的意见了"）被发到 Discord
+
+**原因**: `runSubagentAnnounceFlow()` 有两条投递路径：
+- **Path A** (`shouldSendCompletionDirectly`): 直接把 completionMessage 发到 Discord，绕过父 agent
+- **Path B** (`shouldDeliverExternally`): 把 triggerMessage 发给父 agent，父 agent 的文本回复再被发到 Discord
+
+对于 Discord-bound 的顶级 session（depth = 0），`requesterIsSubagent = false`，Path A 默认开启。
+
+**修复（源码 patch + SOUL.md 双管齐下）**:
+
+```javascript
+// 1. 禁用 Path A（dist/subagent-registry-*.js line ~78473）
+let shouldSendCompletionDirectly = false;
+
+// 2. 统一 buildAnnounceReplyInstruction 三分支为 NO_REPLY 指令
+// lines ~78649-78651，替换 "Convert this completion into a concise update" 为：
+`Your text reply MUST be ONLY: ${SILENT_REPLY_TOKEN} — any descriptive text will leak to external channels.`
+
+// ⚠️ 不要改 shouldDeliverExternally！设为 false 会破坏 announce 队列排水
+```
+
+SOUL.md 侧：chief-director 每次回复只能是工具调用 + NO_REPLY，不能附带任何描述性文字。
+
+**关键教训**: `npm update openclaw` 会覆盖源码 patch，需重新应用。
+
+### 陷阱 13: Agent 回复"好的"被总监误解为敷衍
+
+**症状**: 总监收到 announce 后对 agent 说"你这好的两个字是在敷衍我吗？"
+
+**原因**: 非总监 agent 的直接回复文本会作为 findings 出现在 announce 的 triggerMessage 中。"好的"两个字缺乏信息量，总监模型将其解读为敷衍态度。
+
+**修复**: 把所有非总监 agent 的直接回复从 `好的` 改为 `已完成，详见频道。`。绝对不能改为 `NO_REPLY`（会触发 `isSilentReplyText()` 导致 announce 被静默跳过）。
 
 ---
 
@@ -365,25 +397,25 @@ NO_PROXY=localhost,127.0.0.1,::1,0.0.0.0
 no_proxy=localhost,127.0.0.1,::1,0.0.0.0
 
 # fetch 代理预加载（解决 REST API + memorySearch + CDN 代理问题）
-NODE_OPTIONS=--require=$HOME/.openclaw/proxy-preload.cjs
+NODE_OPTIONS=--require=/Users/evanstudio/.openclaw/proxy-preload.cjs
 
-# 不要设置的：
-# NODE_OPTIONS=--use-env-proxy  <- 破坏 WebSocket（拦截所有连接包括 ws 库）
-# all_proxy=socks5://...        <- 破坏 httpx 和 undici
-# OPENCLAW_LOG_VERBOSE=1        <- 仅调试时临时添加
+# ⚠️ 不要设置的：
+# NODE_OPTIONS=--use-env-proxy  ← 破坏 WebSocket（拦截所有连接包括 ws 库）
+# all_proxy=socks5://...        ← 破坏 httpx 和 undici
+# OPENCLAW_LOG_VERBOSE=1        ← 仅调试时临时添加
 
-# API Keys（按需，替换为实际值）
-OPENAI_API_KEY=<YOUR_OPENAI_API_KEY>
-BOCHA_API_KEY=<YOUR_BOCHA_API_KEY>
-BRAVE_API_KEY=<YOUR_BRAVE_API_KEY>
-FIRECRAWL_API_KEY=<YOUR_FIRECRAWL_API_KEY>
-GOOGLE_API_KEY=<YOUR_GOOGLE_API_KEY>
-TAVILY_API_KEY=<YOUR_TAVILY_API_KEY>
+# API Keys（按需）
+OPENAI_API_KEY=sk-proj-...
+BOCHA_API_KEY=...
+BRAVE_API_KEY=...
+FIRECRAWL_API_KEY=...
+GOOGLE_API_KEY=...
+TAVILY_API_KEY=...
 
 # OpenClaw 服务
-HOME=/Users/<username>
+HOME=/Users/evanstudio
 OPENCLAW_GATEWAY_PORT=18789
-OPENCLAW_GATEWAY_TOKEN=<YOUR_GATEWAY_TOKEN>
+OPENCLAW_GATEWAY_TOKEN=...
 ```
 
 ---
@@ -395,7 +427,7 @@ OPENCLAW_GATEWAY_TOKEN=<YOUR_GATEWAY_TOKEN>
 `ai.openclaw.discord-watchdog` 每 10 分钟运行一次：
 - 检查 gateway 是否在运行
 - 读取日志判断 WebSocket 是否在 login 后断连
-- 如果 login 超过 1 小时且有后续断连 -> 自动重启
+- 如果 login 超过 1 小时且有后续断连 → 自动重启
 
 日志：`~/.openclaw/logs/discord-watchdog.log`
 
