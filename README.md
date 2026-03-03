@@ -7,9 +7,10 @@ Claude Code skill for maintaining and troubleshooting OpenClaw Discord integrati
 When you encounter Discord connectivity issues with OpenClaw agents, invoke `/discord-ops` in Claude Code. The skill provides:
 
 - **5-step diagnostic flow**: Gateway status -> error logs -> WebSocket connection -> message reception -> REST API test
-- **11 documented pitfalls** from real-world production incidents (proxy, WebSocket, config traps)
+- **17 documented pitfalls** from real-world production incidents (proxy, WebSocket, config, Health API, image gen traps)
 - **Ready-to-run commands** for testing Discord REST API, checking bot guild membership, inspecting agent session logs
 - **Restart procedures** (standard & emergency) with verification steps
+- **team-supervisor integration**: Unified 24/7 daemon (6 checks, 30s polling, auto-repair + Discord alerts)
 - **Configuration reference** for plist environment variables, `openclaw.json` Discord section, agent-channel bindings
 
 ## Pitfalls covered
@@ -27,6 +28,12 @@ When you encounter Discord connectivity issues with OpenClaw agents, invoke `/di
 | 9 | Discord REST API bypasses proxy config | REST calls fail while WebSocket works fine |
 | 10 | `subagents.allowAgents` not configured | Agent dispatch blocked, `sessions_spawn` denied |
 | 11 | Codex CLI and OpenClaw OAuth token desync | Model fallback on first call due to refresh token conflict |
+| 12 | Subagent announce messages leak to Discord | System "✅ finished" messages appear in channels |
+| 13 | Agent reply "好的" misinterpreted by director | Director thinks agent is being dismissive |
+| 14 | Opus model narrates between tool calls | Planning text leaks to Discord as messages |
+| 15 | Session cleanup only clears agents/main/ | Other 10 agents retain old conversation context |
+| 16 | Health API shows Discord running=false incorrectly | False-positive gateway restarts; use log-based detection |
+| 17 | Tongyi Wanxiang 429/400 on image generation | Rate limiting and content safety filter on batch calls |
 
 ## Install
 

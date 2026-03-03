@@ -25,8 +25,10 @@ Agent Session (GLM-5 / deepseek-chat)
 |------|------|
 | `~/.openclaw/openclaw.json` | 主配置（Discord token/proxy/guilds/bindings） |
 | `~/Library/LaunchAgents/ai.openclaw.gateway.plist` | Gateway launchd 服务 |
-| `~/Library/LaunchAgents/ai.openclaw.discord-watchdog.plist` | WebSocket 看门狗（每10分钟） |
-| `~/.openclaw/discord-watchdog.sh` | 看门狗脚本（检测 WS 断连+自动重启） |
+| `~/Library/LaunchAgents/ai.openclaw.discord-watchdog.plist` | 旧 WebSocket 看门狗（已被 team-supervisor 取代） |
+| `~/.openclaw/discord-watchdog.sh` | 旧看门狗脚本（已被 team-supervisor 取代） |
+| `~/.openclaw/bin/team-supervisor.py` | **统一守护进程**：6 项巡检、30s 轮询、自动修复 + Discord 告警 |
+| `~/.openclaw/bin/start-supervisor.sh` | 在 tmux 中启动 team-supervisor（幂等） |
 | `~/.openclaw/proxy-preload.cjs` | 全局 fetch 代理（已加载，解决 REST/embedding/CDN 代理） |
 | `~/.openclaw/agents/main/agent/auth-profiles.json` | OAuth token 存储（openai-codex 等） |
 | `~/.codex/auth.json` | Codex CLI OAuth token（需手动同步到 auth-profiles.json） |
@@ -354,6 +356,46 @@ done
 ```
 同时删除 workspace 中的残留文件（如 `workspace-chief-director/drafts/*.md`）。
 
+### 陷阱 16: Health API 显示 Discord running=false 但实际已连接
+
+**症状**: `openclaw gateway call health --json` 返回 `channels.discord.running: false` + `tokenSource: none`，看起来 Discord 断连了，但实际消息收发正常
+
+**原因**: Health API 的 `channels.discord` 状态依赖内部注册机制，存在延迟或遗漏。Gateway 日志（`logged in to discord`）是更可靠的连接证据。
+
+**诊断**: 同时检查两个来源：
+```bash
+# 1. Health API（可能不准）
+openclaw gateway call health --json --timeout 5000 2>&1 | python3 -c "
+import sys,json
+data=json.load(sys.stdin)
+ch=data.get('channels',{}).get('discord',{})
+print(f'health API: running={ch.get(\"running\")}, tokenSource={ch.get(\"tokenSource\")}')
+"
+
+# 2. 日志（权威来源）
+LOG="/tmp/openclaw/openclaw-$(date -u +%Y-%m-%d).log"
+LAST_LOGIN=$(grep 'logged in to discord' "$LOG" 2>/dev/null | tail -1 | cut -d'"' -f2)
+LAST_CLOSE=$(grep 'WebSocket connection closed' "$LOG" 2>/dev/null | tail -1 | cut -d'"' -f2)
+echo "Last login: $LAST_LOGIN"
+echo "Last WS close: $LAST_CLOSE"
+```
+
+**判断逻辑**: 日志中最后一条 `logged in to discord` 时间 > 最后一条 `WebSocket connection closed` 时间 → 连接正常，忽略 Health API。team-supervisor 已采用此逻辑，避免误重启。
+
+### 陷阱 17: 通义万象图片生成 429 限频 / 400 内容安全
+
+**症状**: `generate_image.sh` 批量生成图片时报 HTTP 429 或 400
+
+**原因**:
+- 429: 通义万象 API 有并发限制，连续快速调用触发限频
+- 400: prompt 含敏感词（如"权力""统治""武器"等）触发内容安全过滤
+
+**修复**:
+- 429: 请求之间加 30 秒延迟，或用指数退避重试
+- 400: 用中性安全的 prompt 描述画面，避免直接引用敏感标题
+  - 错误: `"算法即权力：AI如何成为新型统治工具"` → 触发安全过滤
+  - 正确: `"Modern AI technology office, digital dashboard with data visualization"` → 安全通过
+
 ---
 
 ## 重启操作
@@ -440,7 +482,8 @@ OPENAI_API_KEY=sk-proj-...
 BOCHA_API_KEY=...
 BRAVE_API_KEY=...
 FIRECRAWL_API_KEY=...
-GOOGLE_API_KEY=...
+GOOGLE_API_KEY=AIzaSy...      # Imagen 4.0（备用）
+DASHSCOPE_API_KEY=sk-a63c...  # 通义万象 qwen-image-max（当前主用）
 TAVILY_API_KEY=...
 
 # OpenClaw 服务
@@ -453,20 +496,47 @@ OPENCLAW_GATEWAY_TOKEN=...
 
 ## 监控与自动化
 
-### 看门狗服务
+### team-supervisor 统一守护进程（推荐）
 
-`ai.openclaw.discord-watchdog` 每 10 分钟运行一次：
-- 检查 gateway 是否在运行
-- 读取日志判断 WebSocket 是否在 login 后断连
-- 如果 login 超过 1 小时且有后续断连 → 自动重启
+`~/.openclaw/bin/team-supervisor.py` 是统一的 Python 守护进程，每 30 秒轮询 6 项检查：
 
-日志：`~/.openclaw/logs/discord-watchdog.log`
+| 检查项 | 功能 | 自动修复 |
+|--------|------|---------|
+| Check 1: Gateway 存活 | `health --json` 连通性 | 自动 restart，连续 3 次失败告警 |
+| Check 2: Discord 连接 | 日志优先 + Health API 辅助 | 检测 WS 断连后自动 restart |
+| Check 3: Cron Job 健康 | `jobs.json` 连续错误/未投递 | 告警 + 重置 state |
+| Check 4: Agent Session | idle 检测 + 自动催促 | chief-director idle>5min 注入催促消息 |
+| Check 5: Pipeline 状态 | `/tmp/wechat-pipeline-state.json` | 只告警不自动重试 |
+| Check 6: 僵尸 Session | idle>2h 的 session 计数 | >20 个时告警 |
 
-### 手动触发看门狗
+**启动**:
+```bash
+bash ~/.openclaw/bin/start-supervisor.sh
+# 查看: tmux attach -t openclaw-supervisor
+```
+
+**调试模式**:
+```bash
+python3 ~/.openclaw/bin/team-supervisor.py --once           # 单次运行
+python3 ~/.openclaw/bin/team-supervisor.py --once --dry-run  # 只输出不执行
+python3 ~/.openclaw/bin/team-supervisor.py --interval 10     # 10 秒间隔
+```
+
+**告警**: 通过 `team-msg.sh` 发送到 Discord data-analyst 频道，同类告警 30 分钟去重。
+
+**日志**: `/tmp/openclaw-supervisor.log`，自动 rotate（10MB），每 10 分钟输出 heartbeat。
+
+### 旧看门狗（已被 team-supervisor 取代）
+
+以下服务功能已完全被 team-supervisor 覆盖，可以禁用但暂时保留并存：
+
+- `ai.openclaw.discord-watchdog` (launchd, 600s): Discord WebSocket 看门狗 → 被 Check 2 覆盖
+- `discussion-watchdog.py` (launchd, 60s): Agent session 催促 → 被 Check 4 覆盖
 
 ```bash
-bash ~/.openclaw/discord-watchdog.sh
-cat ~/.openclaw/logs/discord-watchdog.log | tail -5
+# 禁用旧看门狗（确认 supervisor 稳定后执行）
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.discord-watchdog.plist
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.openclaw.discussion-watchdog.plist
 ```
 
 ---
